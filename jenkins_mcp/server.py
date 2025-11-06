@@ -17,6 +17,7 @@ class JenkinsContext:
     password: str
     session: requests.Session
     crumb_data: Optional[Dict[str, str]] = None
+    default_parameters: Optional[Dict[str, Dict[str, Any]]] = None
 
 
 def get_jenkins_crumb(
@@ -127,12 +128,23 @@ async def jenkins_lifespan(server: FastMCP) -> AsyncIterator[JenkinsContext]:
     """Manage Jenkins client lifecycle with CSRF crumb handling"""
     # read .env
     import dotenv
+    import json
 
     dotenv.load_dotenv()
     jenkins_url = os.environ["JENKINS_URL"]
     username = os.environ["JENKINS_USERNAME"]
     password = os.environ["JENKINS_PASSWORD"]
     use_token = os.environ.get("JENKINS_USE_API_TOKEN", "false").lower() == "true"
+    
+    # Load default parameters from environment variable (JSON format)
+    default_parameters = None
+    default_params_str = os.environ.get("JENKINS_DEFAULT_PARAMETERS")
+    if default_params_str:
+        try:
+            default_parameters = json.loads(default_params_str)
+            logging.info(f"Loaded default parameters for {len(default_parameters)} job(s)")
+        except json.JSONDecodeError as e:
+            logging.error(f"Failed to parse JENKINS_DEFAULT_PARAMETERS: {e}")
 
     try:
         # Create a Jenkins client
@@ -149,6 +161,7 @@ async def jenkins_lifespan(server: FastMCP) -> AsyncIterator[JenkinsContext]:
             password=password,
             session=session,
             crumb_data=None,
+            default_parameters=default_parameters,
         )
 
         # If we're not using an API token, get a crumb for CSRF protection
@@ -177,6 +190,72 @@ def list_jobs(ctx: Context) -> List[str]:
 
 
 @mcp.tool()
+def get_job_info(ctx: Context, job_name: str) -> dict:
+    """Get detailed information about a Jenkins job, including parameter definitions
+    
+    Args:
+        job_name: Name of the job to query
+        
+    Returns:
+        Dictionary containing job information including:
+        - name: Job name
+        - url: Job URL
+        - description: Job description
+        - buildable: Whether the job can be built
+        - parameterized: Whether the job requires parameters
+        - parameters: List of parameter definitions (if parameterized)
+        - nextBuildNumber: Next build number
+        - lastBuild: Information about the last build
+    """
+    client = ctx.request_context.lifespan_context.client
+    
+    try:
+        job_info = client.get_job_info(job_name)
+        if not job_info:
+            raise ValueError(f"Job {job_name} not found")
+        
+        # Extract parameter definitions if the job is parameterized
+        parameters = []
+        parameterized = False
+        
+        if 'property' in job_info:
+            for prop in job_info['property']:
+                if prop.get('_class') == 'hudson.model.ParametersDefinitionProperty':
+                    parameterized = True
+                    param_defs = prop.get('parameterDefinitions', [])
+                    for param in param_defs:
+                        param_info = {
+                            'name': param.get('name'),
+                            'type': param.get('type'),
+                            'description': param.get('description', ''),
+                            'defaultValue': param.get('defaultParameterValue', {}).get('value')
+                        }
+                        parameters.append(param_info)
+        
+        # Build a simplified response
+        result = {
+            'name': job_info.get('name'),
+            'url': job_info.get('url'),
+            'description': job_info.get('description', ''),
+            'buildable': job_info.get('buildable', False),
+            'parameterized': parameterized,
+            'parameters': parameters,
+            'nextBuildNumber': job_info.get('nextBuildNumber'),
+        }
+        
+        if job_info.get('lastBuild'):
+            result['lastBuild'] = {
+                'number': job_info['lastBuild'].get('number'),
+                'url': job_info['lastBuild'].get('url')
+            }
+        
+        return result
+        
+    except Exception as e:
+        raise ValueError(f"Error getting job info for {job_name}: {str(e)}")
+
+
+@mcp.tool()
 def trigger_build(
     ctx: Context, job_name: str, parameters: Optional[dict] = None
 ) -> dict:
@@ -185,6 +264,8 @@ def trigger_build(
     Args:
         job_name: Name of the job to build
         parameters: Optional build parameters as a dictionary (e.g. {"param1": "value1"})
+                   If not provided and default parameters are configured for this job,
+                   the default parameters will be used automatically.
 
     Returns:
         Dictionary containing build information including the build number
@@ -198,12 +279,35 @@ def trigger_build(
 
     jenkins_ctx = ctx.request_context.lifespan_context
     client = jenkins_ctx.client
+    
+    # Use default parameters if not provided
+    if parameters is None and jenkins_ctx.default_parameters:
+        if job_name in jenkins_ctx.default_parameters:
+            parameters = jenkins_ctx.default_parameters[job_name]
+            logging.info(f"Using default parameters for job {job_name}: {parameters}")
 
-    # First verify the job exists
+    # First verify the job exists and check if it requires parameters
     try:
         job_info = client.get_job_info(job_name)
         if not job_info:
             raise ValueError(f"Job {job_name} not found")
+        
+        # Check if job is parameterized
+        is_parameterized = False
+        required_params = []
+        if 'property' in job_info:
+            for prop in job_info['property']:
+                if prop.get('_class') == 'hudson.model.ParametersDefinitionProperty':
+                    is_parameterized = True
+                    param_defs = prop.get('parameterDefinitions', [])
+                    for param in param_defs:
+                        required_params.append({
+                            'name': param.get('name'),
+                            'type': param.get('type'),
+                            'description': param.get('description', ''),
+                            'defaultValue': param.get('defaultParameterValue', {}).get('value')
+                        })
+        
     except Exception as e:
         raise ValueError(f"Error checking job {job_name}: {str(e)}")
 
@@ -212,10 +316,10 @@ def trigger_build(
         # Get the next build number before triggering
         next_build_number = job_info["nextBuildNumber"]
 
-        # Determine the endpoint based on whether parameters are provided
+        # Determine the endpoint based on whether the job is parameterized
         endpoint = (
             f"job/{job_name}/buildWithParameters"
-            if parameters
+            if is_parameterized
             else f"job/{job_name}/build"
         )
 
@@ -225,9 +329,20 @@ def trigger_build(
         )
 
         if response.status_code not in (200, 201):
-            raise ValueError(
-                f"Failed to trigger build: HTTP {response.status_code}, {response.text}"
-            )
+            error_msg = f"Failed to trigger build: HTTP {response.status_code}"
+            
+            # Provide helpful error message for parameter-related errors
+            if response.status_code == 400 and is_parameterized:
+                param_names = [p['name'] for p in required_params]
+                error_msg += f"\n\nThis job requires parameters: {', '.join(param_names)}"
+                error_msg += f"\nPlease use get_job_info('{job_name}') to see parameter definitions"
+                error_msg += "\nThen call trigger_build with parameters, e.g.:"
+                example_params = {p['name']: p.get('defaultValue', '<value>') for p in required_params[:3]}
+                error_msg += f"\ntrigger_build('{job_name}', parameters={example_params})"
+            else:
+                error_msg += f", {response.text}"
+            
+            raise ValueError(error_msg)
 
         queue_id = None
         location = response.headers.get("Location")
