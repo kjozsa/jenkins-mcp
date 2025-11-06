@@ -17,7 +17,6 @@ class JenkinsContext:
     password: str
     session: requests.Session
     crumb_data: Optional[Dict[str, str]] = None
-    default_parameters: Optional[Dict[str, Dict[str, Any]]] = None
 
 
 def get_jenkins_crumb(
@@ -128,23 +127,12 @@ async def jenkins_lifespan(server: FastMCP) -> AsyncIterator[JenkinsContext]:
     """Manage Jenkins client lifecycle with CSRF crumb handling"""
     # read .env
     import dotenv
-    import json
 
     dotenv.load_dotenv()
     jenkins_url = os.environ["JENKINS_URL"]
     username = os.environ["JENKINS_USERNAME"]
     password = os.environ["JENKINS_PASSWORD"]
     use_token = os.environ.get("JENKINS_USE_API_TOKEN", "false").lower() == "true"
-    
-    # Load default parameters from environment variable (JSON format)
-    default_parameters = None
-    default_params_str = os.environ.get("JENKINS_DEFAULT_PARAMETERS")
-    if default_params_str:
-        try:
-            default_parameters = json.loads(default_params_str)
-            logging.info(f"Loaded default parameters for {len(default_parameters)} job(s)")
-        except json.JSONDecodeError as e:
-            logging.error(f"Failed to parse JENKINS_DEFAULT_PARAMETERS: {e}")
 
     try:
         # Create a Jenkins client
@@ -161,7 +149,6 @@ async def jenkins_lifespan(server: FastMCP) -> AsyncIterator[JenkinsContext]:
             password=password,
             session=session,
             crumb_data=None,
-            default_parameters=default_parameters,
         )
 
         # If we're not using an API token, get a crumb for CSRF protection
@@ -264,8 +251,7 @@ def trigger_build(
     Args:
         job_name: Name of the job to build
         parameters: Optional build parameters as a dictionary (e.g. {"param1": "value1"})
-                   If not provided and default parameters are configured for this job,
-                   the default parameters will be used automatically.
+                   If the job requires parameters, use get_job_info() first to see what parameters are needed.
 
     Returns:
         Dictionary containing build information including the build number
@@ -279,12 +265,6 @@ def trigger_build(
 
     jenkins_ctx = ctx.request_context.lifespan_context
     client = jenkins_ctx.client
-    
-    # Use default parameters if not provided
-    if parameters is None and jenkins_ctx.default_parameters:
-        if job_name in jenkins_ctx.default_parameters:
-            parameters = jenkins_ctx.default_parameters[job_name]
-            logging.info(f"Using default parameters for job {job_name}: {parameters}")
 
     # First verify the job exists and check if it requires parameters
     try:
