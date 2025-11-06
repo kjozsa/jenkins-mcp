@@ -171,7 +171,9 @@ mcp = FastMCP("jenkins-mcp", lifespan=jenkins_lifespan)
 def list_jobs(ctx: Context) -> List[str]:
     """List all Jenkins jobs"""
     client = ctx.request_context.lifespan_context.client
-    return client.get_jobs()
+    jobs = client.get_jobs()
+    # Extract job names from the job dictionaries
+    return [job['name'] for job in jobs]
 
 
 @mcp.tool()

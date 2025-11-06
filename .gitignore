@@ -7,3 +7,5 @@ jenkins_mcp.egg-info/
 *.pyc
 .coverage
 htmlcov/
+.specstory/
+.cursor/
