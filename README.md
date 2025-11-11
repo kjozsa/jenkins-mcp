@@ -40,6 +40,32 @@ Add the MCP server using the following JSON configuration snippet:
 }
 ```
 
+### Alternative: Running locally with uv
+
+You can also run the MCP server locally using uv:
+
+```json
+{
+  "mcpServers": {
+    "jenkins-mcp": {
+      "command": "uv",
+      "args": [
+        "--directory",
+        "/path/to/your/jenkins-mcp-project",
+        "run",
+        "jenkins-mcp"
+      ],
+      "env": {
+        "JENKINS_URL": "https://your-jenkins-server/",
+        "JENKINS_USERNAME": "your-username",
+        "JENKINS_PASSWORD": "your-password-or-api-token",
+        "JENKINS_USE_API_TOKEN": "false"
+      }
+    }
+  }
+}
+```
+
 ## CSRF Crumb Handling
 
 Jenkins implements CSRF protection using "crumbs" - tokens that must be included with POST requests. This MCP server handles CSRF crumbs in two ways:
